@@ -165,6 +165,38 @@ impl VfsNodeOps for DirNode {
         }
     }
 
+    fn rename(&self, src_path: &str, dst_path: &str) -> VfsResult {
+        log::debug!("rename at ramfs: {} -> {}", src_path, dst_path);
+        let (src_name, src_rest) = split_path(src_path);
+        let (dst_name, dst_rest) = split_path(dst_path);
+
+        // RamFS only supports renaming a node within the same directory.
+        if src_rest.is_some() || dst_rest.is_some() {
+            return Err(VfsError::Unsupported);
+        }
+        if src_name.is_empty() || src_name == "." || src_name == ".." {
+            return Err(VfsError::InvalidInput);
+        }
+        if dst_name.is_empty() || dst_name == "." || dst_name == ".." {
+            return Err(VfsError::InvalidInput);
+        }
+        if src_name == dst_name {
+            return Ok(());
+        }
+
+        let mut children = self.children.write();
+        if !children.contains_key(src_name) {
+            return Err(VfsError::NotFound);
+        }
+        if children.contains_key(dst_name) {
+            return Err(VfsError::AlreadyExists);
+        }
+
+        let node = children.remove(src_name).unwrap();
+        children.insert(String::from(dst_name), node);
+        Ok(())
+    }
+
     axfs_vfs::impl_vfs_dir_default! {}
 }
 

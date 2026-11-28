@@ -25,7 +25,7 @@ use vcpu::_run_guest;
 use sbi::SbiMessage;
 use loader::load_vm_image;
 use axhal::mem::PhysAddr;
-use crate::regs::GprIndex::{A0, A1};
+use crate::regs::GprIndex::{self, A0, A1};
 
 const VM_ENTRY: usize = 0x8020_0000;
 
@@ -102,8 +102,15 @@ fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
             }
         },
         Trap::Exception(Exception::IllegalInstruction) => {
+            let inst = stval::read();
+            // The guest runs in VS-mode, where machine CSRs such as `mhartid`
+            // are not accessible. Emulate the read and re-enter the guest.
+            if emulate_mhartid_read(inst, ctx) {
+                ctx.guest_regs.sepc += 4;
+                return false;
+            }
             panic!("Bad instruction: {:#x} sepc: {:#x}",
-                stval::read(),
+                inst,
                 ctx.guest_regs.sepc
             );
         },
@@ -123,6 +130,34 @@ fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
         }
     }
     false
+}
+
+/// Emulates a `mhartid` CSR read for the guest.
+///
+/// The guest executes `csrr a1, mhartid`, which is illegal in VS-mode. We
+/// return a fixed hart ID and let the guest continue with the next
+/// instruction.
+fn emulate_mhartid_read(inst: usize, ctx: &mut VmCpuRegisters) -> bool {
+    const CSR_MHARTID: usize = 0xf14;
+
+    let opcode = inst & 0x7f;
+    let funct3 = (inst >> 12) & 0x7;
+    let rd = ((inst >> 7) & 0x1f) as u32;
+    let rs1 = (inst >> 15) & 0x1f;
+    let csr = (inst >> 20) & 0xfff;
+
+    if opcode != 0x73 || csr != CSR_MHARTID || rs1 != 0 {
+        return false;
+    }
+    // CSRRS/CSRRC and their immediate variants are all read operations here.
+    if !matches!(funct3, 1..=3 | 5..=7) {
+        return false;
+    }
+
+    if let Some(reg) = GprIndex::from_raw(rd) {
+        ctx.guest_regs.gprs.set_reg(reg, 0x1234);
+    }
+    true
 }
 
 fn prepare_guest_context(ctx: &mut VmCpuRegisters) {

@@ -1,37 +1,55 @@
-use std::io::{self, Read};
 use std::fs::File;
+use std::io::{self, Read};
+
+use alloc::vec;
+use axhal::mem::{VirtAddr, PAGE_SIZE_4K};
 use axhal::paging::MappingFlags;
-use axhal::mem::{PAGE_SIZE_4K, phys_to_virt};
 use axmm::AddrSpace;
+
 use crate::VM_ENTRY;
 
+/// Loads the guest kernel image into the VM's address space.
+///
+/// The image is a raw binary produced by `rust-objcopy`, so it is copied
+/// verbatim to `VM_ENTRY`. The guest also reads a magic word from guest
+/// physical address `0x40`; that low page is mapped and populated here.
 pub fn load_vm_image(fname: &str, uspace: &mut AddrSpace) -> io::Result<()> {
-    let mut buf = [0u8; 64];
-    load_file(fname, &mut buf)?;
-
-    uspace.map_alloc(VM_ENTRY.into(), PAGE_SIZE_4K, MappingFlags::READ|MappingFlags::WRITE|MappingFlags::EXECUTE|MappingFlags::USER, true).unwrap();
-
-    let (paddr, _, _) = uspace
-        .page_table()
-        .query(VM_ENTRY.into())
-        .unwrap_or_else(|_| panic!("Mapping failed for segment: {:#x}", VM_ENTRY));
-
-    ax_println!("paddr: {:#x}", paddr);
-
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            buf.as_ptr(),
-            phys_to_virt(paddr).as_mut_ptr(),
-            PAGE_SIZE_4K,
-        );
+    let mut file = File::open(fname)?;
+    let size = file.metadata()?.len() as usize;
+    if size == 0 {
+        return Err(io::Error::InvalidInput);
     }
 
-    Ok(())
-}
+    let pages = (size + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;
+    let map_size = pages * PAGE_SIZE_4K;
+    uspace
+        .map_alloc(
+            VirtAddr::from(VM_ENTRY),
+            map_size,
+            MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE | MappingFlags::USER,
+            true,
+        )
+        .map_err(|_| io::Error::NoMemory)?;
 
-fn load_file(fname: &str, buf: &mut [u8]) -> io::Result<usize> {
-    ax_println!("app: {}", fname);
-    let mut file = File::open(fname)?;
-    let n = file.read(buf)?;
-    Ok(n)
+    let mut buf = vec![0u8; size];
+    file.read_exact(&mut buf)?;
+    uspace
+        .write(VirtAddr::from(VM_ENTRY), &buf)
+        .map_err(|_| io::Error::BadAddress)?;
+
+    // The guest reads a magic value from GPA 0x40 with `ld a0, 64(zero)`.
+    uspace
+        .map_alloc(
+            VirtAddr::from(0usize),
+            PAGE_SIZE_4K,
+            MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
+            true,
+        )
+        .map_err(|_| io::Error::NoMemory)?;
+    uspace
+        .write(VirtAddr::from(0x40usize), &0x6688u64.to_le_bytes())
+        .map_err(|_| io::Error::BadAddress)?;
+
+    ax_println!("Loaded VM image: {} ({} bytes)", fname, size);
+    Ok(())
 }

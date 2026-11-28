@@ -1,13 +1,16 @@
 #![allow(dead_code)]
 
 use core::ffi::{c_void, c_char, c_int};
+use alloc::vec;
 use axhal::arch::TrapFrame;
+use axhal::mem::{MemoryAddr, VirtAddr, PAGE_SIZE_4K};
 use axhal::trap::{register_trap_handler, SYSCALL};
 use axerrno::LinuxError;
 use axtask::current;
 use axtask::TaskExtRef;
 use axhal::paging::MappingFlags;
 use arceos_posix_api as api;
+use memory_addr::VirtAddrRange;
 
 const SYS_IOCTL: usize = 29;
 const SYS_OPENAT: usize = 56;
@@ -131,16 +134,83 @@ fn handle_syscall(tf: &TrapFrame, syscall_num: usize) -> isize {
     ret
 }
 
-#[allow(unused_variables)]
 fn sys_mmap(
     addr: *mut usize,
     length: usize,
     prot: i32,
     flags: i32,
     fd: i32,
-    _offset: isize,
+    offset: isize,
 ) -> isize {
-    unimplemented!("no sys_mmap!");
+    let result = (|| -> axerrno::LinuxResult<usize> {
+        if length == 0 {
+            return Err(LinuxError::EINVAL);
+        }
+
+        let prot = MmapProt::from_bits_truncate(prot);
+        let flags = MmapFlags::from_bits_truncate(flags);
+
+        // Round the mapping length up to whole pages.
+        let length = length
+            .checked_add(PAGE_SIZE_4K - 1)
+            .ok_or(LinuxError::EINVAL)?
+            & !(PAGE_SIZE_4K - 1);
+
+        let curr = current();
+        let mut aspace = curr.task_ext().aspace.lock();
+        let base = aspace.base();
+        let limit = VirtAddrRange::from_start_size(base, aspace.size());
+
+        // `mmap(NULL, ...)` must not return the null page; start searching at a
+        // high address that is safely above the loaded user image.
+        const MMAP_HINT: usize = 0x1000_0000;
+        let hint = if addr.is_null() {
+            VirtAddr::from_usize(MMAP_HINT)
+        } else {
+            VirtAddr::from_usize(addr as usize).align_down_4k()
+        };
+        let vaddr = if flags.contains(MmapFlags::MAP_FIXED) {
+            hint
+        } else {
+            aspace
+                .find_free_area(hint, length, limit)
+                .ok_or(LinuxError::ENOMEM)?
+        };
+
+        let mapping_flags: MappingFlags = prot.into();
+        aspace
+            .map_alloc(vaddr, length, mapping_flags, true)
+            .map_err(|_| LinuxError::ENOMEM)?;
+
+        if !flags.contains(MmapFlags::MAP_ANONYMOUS) {
+            if fd < 0 {
+                let _ = aspace.unmap(vaddr, length);
+                return Err(LinuxError::EBADF);
+            }
+            if offset != 0 {
+                api::sys_lseek(fd, offset as _, 0);
+            }
+
+            let mut buf = vec![0u8; length];
+            let n = api::sys_read(fd, buf.as_mut_ptr() as *mut c_void, length);
+            if n < 0 {
+                let _ = aspace.unmap(vaddr, length);
+                return Err(LinuxError::EIO);
+            }
+            if n > 0 {
+                aspace
+                    .write(vaddr, &buf[..n as usize])
+                    .map_err(|_| LinuxError::EFAULT)?;
+            }
+        }
+
+        Ok(vaddr.as_usize())
+    })();
+
+    match result {
+        Ok(vaddr) => vaddr as isize,
+        Err(err) => -err.code() as isize,
+    }
 }
 
 fn sys_openat(dfd: c_int, fname: *const c_char, flags: c_int, mode: api::ctypes::mode_t) -> isize {
